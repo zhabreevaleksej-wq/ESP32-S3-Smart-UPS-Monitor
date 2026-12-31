@@ -1,5 +1,7 @@
 # ESP32-S3 Smart UPS Monitor
 
+**Current 3S bench wiring:** [ESP32-C3 battery sensing and UPS connections (Ukrainian)](docs/WIRING_3S_C3.md). The repository firmware remains v3.9 and the following sections describe that earlier YX850 setup. The new bench sends cell readings from C3 over Wi-Fi. Do not connect battery negative directly to UPS OUT−.
+
 **Stable firmware: v3.9 (22 November 2026)** · [Українська версія](README.md)
 
 Experimental battery-backup monitoring for a Wi-Fi router and optical network unit (ONU), using ESP32-S3, INA226, a YX850 relay switch, and LM2596 DC-DC converters.
