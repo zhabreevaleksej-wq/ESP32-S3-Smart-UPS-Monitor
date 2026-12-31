@@ -13,6 +13,9 @@
 #include <math.h>
 #include <esp_system.h>
 #include <time.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 
 // =====================================================
 // ESP32-S3 SMART UPS MONITOR
@@ -21,7 +24,7 @@
 // System Diagnostics
 // =====================================================
 
-static const char* const FIRMWARE_VERSION = "v3.9";
+static const char* const FIRMWARE_VERSION = "v3.11";
 static const char* const BUILD_DATE = __DATE__;
 static const char* const BUILD_TIME = __TIME__;
 
@@ -50,20 +53,7 @@ constexpr float ADAPTER_OFF_THRESHOLD_V = 0.65f; // ADC pin volts
 constexpr uint8_t SOURCE_CONFIRM_SAMPLES = 2;
 
 
-constexpr uint8_t TAP_PINS[6] = {
-  4, 5, 6, 7, 8, 9
-};
-
-// Calibrated voltage-divider coefficients
-constexpr float TAP_RATIO[6] = {
-  8.0279f,  // B1 / GPIO4
-  8.0337f,  // B2 / GPIO5
-  7.9621f,  // B3 / GPIO6
-  7.8000f,  // B4 / GPIO7 - not calibrated
-  7.8000f,  // B5 / GPIO8 - not calibrated
-  7.8000f   // B6 / GPIO9 - not calibrated
-};
-
+// Cell taps arrive over Wi-Fi from the battery-side C3.
 constexpr float CELL_MIN_DETECT = 2.5f;
 constexpr float CELL_MAX_DETECT = 4.30f;
 
@@ -81,11 +71,13 @@ constexpr const char* POWER_STATE_FILE = "/power_state.txt";
 constexpr uint32_t MEASUREMENT_LOG_INTERVAL_MS = 5UL * 60UL * 1000UL;
 constexpr size_t MAX_MEASUREMENT_RECORDS = 7UL * 24UL * 12UL; // 2016
 constexpr size_t COMPACT_KEEP_RECORDS = 6UL * 24UL * 12UL;   // 1728
-constexpr const char* MEASUREMENT_LOG_FILE = "/measurements.csv";
-constexpr const char* MEASUREMENT_TEMP_FILE = "/measurements.tmp";
+// Keep the old history intact as a backup. New records use the 3S schema.
+constexpr const char* LEGACY_MEASUREMENT_FILE = "/measurements.csv";
+constexpr const char* MEASUREMENT_LOG_FILE = "/measurements3s.csv";
+constexpr const char* MEASUREMENT_TEMP_FILE = "/measurements3s.tmp";
 constexpr const char* MEASUREMENT_CSV_HEADER =
     "timestamp,source,cells,battery_v,bus_v,current_ma,power_w,"
-    "cell1_v,cell2_v,cell3_v,cell4_v,cell5_v,cell6_v\n";
+    "cell1_v,cell2_v,cell3_v\n";
 
 // Energy counters: accumulated measured Wh, persisted approximately every 5 minutes.
 constexpr const char* ENERGY_FILE = "/energy.txt";
@@ -120,8 +112,8 @@ INA226 ina226(0x40);
 bool inaOK = false;
 bool littlefsMounted = false;
 
-float taps[6] = {};
-float cells[6] = {};
+float taps[3] = {};
+float cells[3] = {};
 
 int cellCount = 0;
 bool batteryValid = false;
@@ -131,6 +123,27 @@ float busV = 0.0f;
 float currentMA = 0.0f;
 float powerMW = 0.0f;
 
+// Battery taps are measured by the separate C3 on the battery side.
+// No electrical connection between the C3 and S3 grounds is required.
+// Set these in the local, untracked include/secrets.h.
+#ifndef BATTERY_C3_URL
+#error "Define BATTERY_C3_URL in include/secrets.h"
+#endif
+#ifndef BATTERY_C3_MAC
+#error "Define BATTERY_C3_MAC in include/secrets.h"
+#endif
+constexpr uint32_t BATTERY_POLL_MS = 5000;
+constexpr uint32_t BATTERY_MAX_AGE_MS = 25000;
+struct RemoteBatterySnapshot {
+  bool valid = false;
+  float tap[3] = {};
+  uint32_t sourceAgeMs = 0;
+  uint32_t receivedMs = 0;
+};
+static QueueHandle_t batteryQueue = nullptr;
+// Only the main loop reads/writes this snapshot. The worker uses the queue.
+static RemoteBatterySnapshot remoteBattery{};
+
 
 
 // Power-source indication is inferred from adapter voltage only.
@@ -139,6 +152,7 @@ AdapterState lastEnergySource = AdapterState::Unknown;
 
 // Measurement history accumulator (new feature; event log untouched).
 size_t measurementRecordCount = 0;
+bool measurementStorageReady = false;
 uint32_t measurementWindowStart = 0;
 uint16_t measurementWindowSamples = 0;
 AdapterState measurementSource = AdapterState::Unknown;
@@ -147,7 +161,7 @@ double measurementBatteryV = 0.0;
 double measurementBusV = 0.0;
 double measurementCurrentMA = 0.0;
 double measurementPowerMW = 0.0;
-double measurementCells[6] = {};
+double measurementCells[3] = {};
 
 
 AdapterState adapterState = AdapterState::Unknown;
@@ -346,26 +360,6 @@ void accumulateOutageTime() {
 // ADC
 // =====================================================
 
-float readTap(uint8_t channel) {
-  const uint8_t pin = TAP_PINS[channel];
-
-  // Discard first reading after switching ADC channel
-  analogReadMilliVolts(pin);
-  delay(2);
-
-  uint32_t sum = 0;
-
-  for (int j = 0; j < 24; ++j) {
-    sum += analogReadMilliVolts(pin);
-    delay(1);
-  }
-
-  const float adcVoltage =
-      (sum / 24.0f) / 1000.0f;
-
-  return adcVoltage * TAP_RATIO[channel];
-}
-
 // =====================================================
 // ADAPTER INPUT SENSING (GPIO10 / ADC1)
 // =====================================================
@@ -506,42 +500,84 @@ void sampleAdapterInput() {
 // MEASUREMENTS
 // =====================================================
 
-void sampleSensors() {
-  for (int i = 0; i < 6; ++i) {
-    taps[i] = readTap(i);
-    cells[i] = 0.0f;
+// Read the C3 in a separate task so network timeouts cannot block sampling.
+static RemoteBatterySnapshot fetchRemoteBattery() {
+  RemoteBatterySnapshot out{};
+  if (WiFi.status() != WL_CONNECTED) return out;
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(1200);
+  http.setTimeout(1500);
+  http.setReuse(false);
+  if (!http.begin(client, BATTERY_C3_URL)) return out;
+  const int code = http.GET();
+  const int size = http.getSize();
+  if (code != 200 || size < 0 || size > 1024) {
+    http.end();
+    return out;
   }
+  const String payload = http.getString();
+  http.end();
+  if (payload.length() > 1024) return out;
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) return out;
+  const String mac = doc["mac"] | "";
+  if ((doc["schema"] | 0) != 1 || !(doc["valid"] | false) ||
+      (doc["count"] | 0) != 3 || !mac.equalsIgnoreCase(BATTERY_C3_MAC) ||
+      !doc["ageMs"].is<uint32_t>()) return out;
+  const uint32_t age = doc["ageMs"].as<uint32_t>();
+  if (age > BATTERY_MAX_AGE_MS) return out;
+  JsonArrayConst tapsIn = doc["taps"].as<JsonArrayConst>();
+  if (tapsIn.size() != 3) return out;
+  float previous = 0.0f;
+  for (int i = 0; i < 3; ++i) {
+    if (!tapsIn[i].is<float>()) return RemoteBatterySnapshot{};
+    const float tap = tapsIn[i].as<float>();
+    const float cell = tap - previous;
+    if (!isfinite(tap) || !isfinite(cell) ||
+        cell < CELL_MIN_DETECT || cell > CELL_MAX_DETECT) return RemoteBatterySnapshot{};
+    out.tap[i] = tap;
+    previous = tap;
+  }
+  out.sourceAgeMs = age;
+  out.receivedMs = millis();
+  out.valid = true;
+  return out;
+}
 
+static void batteryMonitorWorker(void*) {
+  while (true) {
+    const RemoteBatterySnapshot snapshot = fetchRemoteBattery();
+    if (batteryQueue) xQueueOverwrite(batteryQueue, &snapshot);
+    vTaskDelay(pdMS_TO_TICKS(BATTERY_POLL_MS));
+  }
+}
+
+static void updateRemoteBattery() {
+  RemoteBatterySnapshot incoming{};
+  if (batteryQueue && xQueueReceive(batteryQueue, &incoming, 0) == pdTRUE)
+    remoteBattery = incoming;
+  for (int i = 0; i < 3; ++i) { taps[i] = 0.0f; cells[i] = 0.0f; }
   cellCount = 0;
   batteryValid = false;
   batteryV = 0.0f;
-
+  if (WiFi.status() != WL_CONNECTED || !remoteBattery.valid) return;
+  const uint64_t age = (uint64_t)remoteBattery.sourceAgeMs +
+                       (uint32_t)(millis() - remoteBattery.receivedMs);
+  if (age > BATTERY_MAX_AGE_MS) return;
   float previous = 0.0f;
-
-  for (int i = 0; i < 6; ++i) {
-    const float v = taps[i] - previous;
-
-    if (!isfinite(v) ||
-        v < CELL_MIN_DETECT ||
-        v > CELL_MAX_DETECT) {
-      break;
-    }
-
-    cells[i] = v;
-    ++cellCount;
+  for (int i = 0; i < 3; ++i) {
+    taps[i] = remoteBattery.tap[i];
+    cells[i] = taps[i] - previous;
     previous = taps[i];
   }
+  cellCount = 3;
+  batteryV = taps[2];
+  batteryValid = true;
+}
 
-  if (cellCount > 0) {
-    batteryV = taps[cellCount - 1];
-    batteryValid = true;
-
-    for (int i = cellCount; i < 6; ++i) {
-      if (taps[i] > 0.5f) {
-        batteryValid = false;
-      }
-    }
-  }
+void sampleSensors() {
+  updateRemoteBattery();
 
   sampleAdapterInput();
 
@@ -831,6 +867,74 @@ void resetMeasurementWindow() {
   for (double &value : measurementCells) value = 0;
 }
 
+// Copy 3S (and no-battery) records from the old CSV into the new schema.
+// The original is never modified. A complete temporary file is renamed only
+// after a successful write; on failure logging stays disabled for this boot.
+bool prepareMeasurementStorage() {
+  if (!littlefsMounted) return false;
+  if (LittleFS.exists(MEASUREMENT_LOG_FILE)) {
+    File existing = LittleFS.open(MEASUREMENT_LOG_FILE, "r");
+    if (!existing) return false;
+    String header = existing.readStringUntil('\n');
+    existing.close();
+    header.trim();
+    String expected = MEASUREMENT_CSV_HEADER;
+    expected.trim();
+    return header == expected;
+  }
+  if (!LittleFS.exists(LEGACY_MEASUREMENT_FILE)) return true;
+  File src = LittleFS.open(LEGACY_MEASUREMENT_FILE, "r");
+  if (!src) return false;
+  String header = src.readStringUntil('\n');
+  header.trim();
+  if (!header.startsWith("timestamp,source,cells,battery_v,bus_v,current_ma,power_w,cell1_v,cell2_v,cell3_v")) {
+    src.close();
+    Serial.println("MEASUREMENTS: Unrecognized legacy header; original preserved");
+    return false;
+  }
+  if (LittleFS.exists(MEASUREMENT_TEMP_FILE) && !LittleFS.remove(MEASUREMENT_TEMP_FILE)) {
+    src.close();
+    return false;
+  }
+  File dst = LittleFS.open(MEASUREMENT_TEMP_FILE, "w");
+  if (!dst) { src.close(); return false; }
+  bool ok = dst.print(MEASUREMENT_CSV_HEADER) == strlen(MEASUREMENT_CSV_HEADER);
+  size_t copied = 0;
+  size_t skipped = 0;
+  while (ok && src.available()) {
+    String line = src.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line.startsWith("timestamp,")) continue;
+    int first = line.indexOf(',');
+    int second = first >= 0 ? line.indexOf(',', first + 1) : -1;
+    int third = second >= 0 ? line.indexOf(',', second + 1) : -1;
+    if (third < 0) { ++skipped; continue; }
+    String count = line.substring(second + 1, third);
+    if (count != "3" && count != "0") { ++skipped; continue; }
+    int commas = 0;
+    int end = -1;
+    for (unsigned i = 0; i < line.length(); ++i) {
+      if (line[i] == ',' && ++commas == 10) { end = (int)i; break; }
+    }
+    if (commas < 9) { ++skipped; continue; }
+    if (end >= 0) line = line.substring(0, end);
+    ok = dst.print(line + "\n") == line.length() + 1;
+    ++copied;
+    if ((copied & 63U) == 0) delay(1);
+  }
+  if (ok && src.position() != src.size()) ok = false;
+  if (ok) { dst.flush(); ok = !dst.getWriteError(); }
+  dst.close(); src.close();
+  if (!ok || !LittleFS.rename(MEASUREMENT_TEMP_FILE, MEASUREMENT_LOG_FILE)) {
+    LittleFS.remove(MEASUREMENT_TEMP_FILE);
+    Serial.println("MEASUREMENTS: Migration failed; legacy file preserved");
+    return false;
+  }
+  Serial.printf("MEASUREMENTS: 3S migration copied=%u skipped=%u; legacy preserved\n",
+                (unsigned)copied, (unsigned)skipped);
+  return true;
+}
+
 // Count existing CSV rows once during boot, without loading the file in RAM.
 void initializeMeasurementLog() {
   measurementRecordCount = 0;
@@ -856,7 +960,7 @@ void initializeMeasurementLog() {
 // Compact only after more than 7 days of rows have accumulated.
 // Keep the original file until a complete temporary copy is ready.
 bool compactMeasurementLog() {
-  if (!littlefsMounted || measurementRecordCount <= MAX_MEASUREMENT_RECORDS) {
+  if (!littlefsMounted || !measurementStorageReady || measurementRecordCount <= MAX_MEASUREMENT_RECORDS) {
     return true;
   }
   File src = LittleFS.open(MEASUREMENT_LOG_FILE, "r");
@@ -904,7 +1008,7 @@ bool compactMeasurementLog() {
 }
 
 bool appendMeasurementWindow() {
-  if (!littlefsMounted || !measurementWindowSamples || !isTimeValid()) {
+  if (!littlefsMounted || !measurementStorageReady || !measurementWindowSamples || !isTimeValid()) {
     return false;
   }
   const double count = measurementWindowSamples;
@@ -916,17 +1020,17 @@ bool appendMeasurementWindow() {
   record += ',';
   record += String(measurementCellCount);
   record += ',';
-  record += String(measurementBatteryV / count, 3);
+  // An empty field means battery voltage is unavailable.
+  if (measurementCellCount > 0) record += String(measurementBatteryV / count, 3);
   record += ',';
   record += String(measurementBusV / count, 3);
   record += ',';
   record += String(measurementCurrentMA / count, 2);
   record += ',';
   record += String(measurementPowerMW / (1000.0 * count), 3);
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 3; ++i) {
     record += ',';
-    record += i < measurementCellCount
-        ? String(measurementCells[i] / count, 3) : String("0.000");
+    if (i < measurementCellCount) record += String(measurementCells[i] / count, 3);
   }
   record += '\n';
 
@@ -962,35 +1066,41 @@ bool appendMeasurementWindow() {
 // Called once after each 3-second sensor sample. Averages samples across
 // a 5-minute window, rather than writing continuously to flash.
 void accumulateMeasurement() {
-  const bool valid = inaOK && batteryValid && cellCount > 0 &&
-      adapterState != AdapterState::Unknown &&
-      isfinite(batteryV) && isfinite(busV) &&
-      isfinite(currentMA) && isfinite(powerMW);
+  // Output telemetry is independent of optional battery-tap readings.
+  const bool valid = inaOK && adapterState != AdapterState::Unknown &&
+      isfinite(busV) && isfinite(currentMA) && isfinite(powerMW);
   if (!valid) {
     resetMeasurementWindow();
     return;
   }
-  for (int i = 0; i < cellCount; ++i) {
-    if (!isfinite(cells[i])) {
-      resetMeasurementWindow();
-      return;
+
+  int availableCells = 0;
+  if (batteryValid && cellCount == 3 && isfinite(batteryV)) {
+    availableCells = cellCount;
+    for (int i = 0; i < availableCells; ++i) {
+      if (!isfinite(cells[i])) {
+        availableCells = 0;
+        break;
+      }
     }
   }
+
   if (measurementWindowSamples &&
-      (measurementSource != adapterState || measurementCellCount != cellCount)) {
-    // Do not average together samples from different input-source states.
+      (measurementSource != adapterState || measurementCellCount != availableCells)) {
     resetMeasurementWindow();
   }
   if (!measurementWindowSamples) {
     measurementWindowStart = millis();
     measurementSource = adapterState;
-    measurementCellCount = cellCount;
+    measurementCellCount = availableCells;
   }
-  measurementBatteryV += batteryV;
+  if (availableCells > 0) {
+    measurementBatteryV += batteryV;
+    for (int i = 0; i < availableCells; ++i) measurementCells[i] += cells[i];
+  }
   measurementBusV += busV;
   measurementCurrentMA += currentMA;
   measurementPowerMW += powerMW;
-  for (int i = 0; i < cellCount; ++i) measurementCells[i] += cells[i];
   ++measurementWindowSamples;
 
   if ((uint32_t)(millis() - measurementWindowStart) >=
@@ -1075,6 +1185,7 @@ void sendData() {
   json += "\"inaReady\":";
   json += (inaOK ? "true" : "false");
 
+  json += ",\"batterySource\":\"c3_wifi\"";
   json += ",\"batteryValid\":";
   json += (batteryValid ? "true" : "false");
 
@@ -1175,14 +1286,14 @@ json += String((uint32_t)time(nullptr));
   json += "\"";
 
   json += ",\"taps\":[";
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 3; ++i) {
     if (i) json += ",";
     json += String(taps[i], 3);
   }
   json += "]";
 
   json += ",\"cells\":[";
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 3; ++i) {
     if (i) json += ",";
     json += String(cells[i], 3);
   }
@@ -1219,7 +1330,7 @@ header{text-align:center;padding:12px 10px 8px}h1{font-size:21px;margin:0}header
 .source{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:9px}
 .source strong{font-size:19px}.source small{color:#a6bfdf;display:block;margin-top:3px}
 .ok{color:#4ade80}.warn{color:#fbbf24}.danger{color:#fb7185}.muted{color:#9bb3d6;font-size:12px}
-h2{font-size:15px;margin:13px 0 7px}.cellgrid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+h2{font-size:15px;margin:13px 0 7px}.cellgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .cellitem{background:#182940;border:1px solid #304765;border-radius:9px;padding:9px;min-width:0}
 .cellitem strong{display:block;font-size:16px;margin-top:3px}.track{height:5px;background:#33455d;border-radius:8px;margin-top:7px;overflow:hidden}
 .fill{height:100%;background:#35c98c}.fill.warnfill{background:#fbbf24}
@@ -1245,7 +1356,7 @@ table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:11px 12p
 <div class="card"><div class="label">Розбаланс</div><div class="value" id="imbalance">—</div></div>
 </div>
 <h2>Напруга комірок <span id="count" class="muted"></span></h2><div class="cellgrid" id="cells"></div>
-<h2>Балансувальні канали B1–B6</h2><div class="cellgrid" id="taps"></div>
+<h2>Балансувальні канали B1–B3</h2><div class="cellgrid" id="taps"></div>
 <h2>Графіки (останні 60 вимірювань)</h2><div class="charts">
 <div class="card"><div class="label">Напруга шини, В</div><canvas class="chart" id="chartV"></canvas></div>
 <div class="card"><div class="label">Струм, мА</div><canvas class="chart" id="chartI"></canvas></div>
@@ -1337,8 +1448,9 @@ async function loadHistoricData(){
   for(const line of csv.split(/\r?\n/)){
    if(!line||line.startsWith('timestamp,'))continue;
    const c=line.trim().split(',');if(c.length<7)continue;
-   const t=Number(c[0]),battery=Number(c[3]),current=Number(c[5]),power=Number(c[6]);
-   if(Number.isFinite(t)&&t>0&&[battery,current,power].every(Number.isFinite))rows.push({t,battery,current,power,source:c[1]});
+   const t=Number(c[0]),rawBattery=Number(c[3]),current=Number(c[5]),power=Number(c[6]);
+   const battery=c[3].trim()!==''&&Number.isFinite(rawBattery)&&rawBattery>0?rawBattery:null;
+   if(Number.isFinite(t)&&t>0&&c[5].trim()!==''&&c[6].trim()!==''&&[current,power].every(Number.isFinite))rows.push({t,battery,current,power,source:c[1]});
   }
   historicRows=rows.sort((a,b)=>a.t-b.t);historicLoaded=true;drawHistoricCharts();
  }catch(err){status.textContent='Не вдалося завантажити історію: '+err.message;console.error(err);}
@@ -1349,15 +1461,22 @@ function historicLine(canvas,rows,key,unit){
  const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
  const left=58,right=12,top=20,bottom=33,pw=w-left-right,ph=h-top-bottom;
  ctx.font='11px system-ui';ctx.strokeStyle='#38516f';ctx.fillStyle='#aec4df';ctx.lineWidth=1;
- if(!rows.length){ctx.fillText('Немає даних за вибраний період',left,top+25);return;}
- let min=Math.min(...rows.map(r=>r[key])),max=Math.max(...rows.map(r=>r[key]));
+ const available=rows.filter(r=>Number.isFinite(r[key]));
+ if(!available.length){ctx.fillText('Немає даних за вибраний період',left,top+25);return;}
+ let min=Math.min(...available.map(r=>r[key])),max=Math.max(...available.map(r=>r[key]));
  const margin=Math.max((max-min)*0.12,key==='battery'?0.025:key==='power'?0.05:1);min-=margin;max+=margin;
  const start=Math.min(...rows.map(r=>r.t)),end=Math.max(...rows.map(r=>r.t));
  for(let j=0;j<=3;j++){const y=top+ph*j/3;ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();ctx.fillText((max-(max-min)*j/3).toFixed(key==='current'?0:2),4,y+4);}
  const x=t=>left+(end===start?pw/2:(t-start)/(end-start)*pw),y=v=>top+(max-v)/(max-min)*ph;
  ctx.strokeStyle='#55b5ff';ctx.lineWidth=2;ctx.beginPath();
- rows.forEach((r,i)=>{if(i===0)ctx.moveTo(x(r.t),y(r[key]));else ctx.lineTo(x(r.t),y(r[key]));});ctx.stroke();
- if(rows.length===1){ctx.fillStyle='#55b5ff';ctx.beginPath();ctx.arc(x(rows[0].t),y(rows[0][key]),3,0,Math.PI*2);ctx.fill();}
+ let previousTime=null;
+ rows.forEach(r=>{
+  if(!Number.isFinite(r[key])){previousTime=null;return;}
+  if(previousTime===null||r.t-previousTime>450)ctx.moveTo(x(r.t),y(r[key]));
+  else ctx.lineTo(x(r.t),y(r[key]));
+  previousTime=r.t;
+ });ctx.stroke();
+ if(available.length===1){ctx.fillStyle='#55b5ff';ctx.beginPath();ctx.arc(x(available[0].t),y(available[0][key]),3,0,Math.PI*2);ctx.fill();}
  ctx.fillStyle='#aec4df';ctx.textAlign='left';ctx.fillText(historyDate(start),left,h-7);ctx.textAlign='right';ctx.fillText(historyDate(end),w-right,h-7);ctx.textAlign='left';
 }
 // Each stored row is approximately one averaged five-minute window.
@@ -1458,7 +1577,7 @@ $('moreOutages').addEventListener('click',()=>{outageVisible+=10;renderOutages()
 function tile(label,value,warning){const el=document.createElement('div');el.className='cellitem';const a=document.createElement('div');a.className='label';a.textContent=label;const b=document.createElement('strong');b.textContent=value;if(warning)b.className='warn';el.append(a,b);return el;}
 async function update(){try{const r=await fetch('/api/data',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();latestData=d;$('powerSource').textContent=d.powerSource==='adapter'?'Адаптер 12 В':d.powerSource==='battery'?'Акумулятор':'Визначення...';$('powerSource').className=d.powerSource==='adapter'?'ok':d.powerSource==='battery'?'warn':'';$('adapterVoltage').textContent='Вхід DC+: '+(typeof d.adapterInputVoltage==='number'?'≈ '+d.adapterInputVoltage.toFixed(2)+' В':'—');$('status').textContent=d.batteryValid?'Батарея: конфігурацію визначено':'Конфігурацію батареї не підтверджено';$('status').className='card notice '+(d.batteryValid?'ok':'warn');$('battery').textContent=d.batteryValid?d.batteryVoltage.toFixed(2)+' В':'—';$('bus').textContent=d.inaReady?d.busVoltage.toFixed(2)+' В':'—';$('current').textContent=d.inaReady?d.currentMA.toFixed(1)+' мА':'—';$('power').textContent=d.inaReady?(d.powerMW/1000).toFixed(2)+' Вт':'—';$('soc').textContent=d.batteryValid?approxSOC(d.batteryVoltage/d.detectedCells)+' %':'—';$('count').textContent=d.batteryValid?'· '+d.detectedCells+'S':'';
 const cellBox=$('cells');cellBox.replaceChildren();const vs=d.batteryValid?d.cells.slice(0,d.detectedCells):[];const imbalance=vs.length?Math.max(...vs)-Math.min(...vs):0;$('imbalance').textContent=vs.length?(imbalance*1000).toFixed(0)+' мВ':'—';if(vs.length){vs.forEach((v,i)=>{const el=tile('Комірка '+(i+1),v.toFixed(3)+' В',v<3.3||v>4.2);const track=document.createElement('div');track.className='track';const fill=document.createElement('div');fill.className='fill'+(v<3.3||v>4.2?' warnfill':'');fill.style.width=Math.max(0,Math.min(100,v/4.2*100))+'%';track.appendChild(fill);el.appendChild(track);cellBox.appendChild(el);});}else cellBox.textContent='Немає підтверджених даних про комірки.';
-const tapBox=$('taps');tapBox.replaceChildren();d.taps.forEach((v,i)=>tapBox.appendChild(tile('B'+(i+1),v.toFixed(3)+' В')));
+const tapBox=$('taps');tapBox.replaceChildren();d.taps.slice(0,3).forEach((v,i)=>tapBox.appendChild(tile('B'+(i+1),d.batteryValid&&i<d.detectedCells?v.toFixed(3)+' В':'—')));
 const warnings=[];if(vs.some(v=>v<3.3))warnings.push('Низька напруга однієї або кількох комірок.');if(vs.some(v=>v>4.2))warnings.push('Напруга комірки перевищує 4,20 В.');if(imbalance>0.10)warnings.push('Різниця між комірками понад 100 мВ.');$('alerts').textContent=!d.batteryValid?'Перевір балансувальні канали.':warnings.length?warnings.join(' '):'Критичних відхилень за заданими порогами не виявлено.';
 $('outageCount').textContent=typeof d.outageCount==='number'?d.outageCount:'—';$('outageLast').textContent=durationText(d.outageLastSeconds);$('outageTotal').textContent=durationText(d.outageTotalSeconds);$('outageLongest').textContent=durationText(d.outageLongestSeconds);$('adapterWh').textContent=typeof d.adapterEnergyWh==='number'?d.adapterEnergyWh.toFixed(3)+' Wh':'—';$('batteryWh').textContent=typeof d.batteryEnergyWh==='number'?d.batteryEnergyWh.toFixed(3)+' Wh':'—';$('firmwareVersion').textContent=d.firmwareVersion||'—';$('headerVersion').textContent=d.firmwareVersion||'v3.9';$('inaState').textContent=d.inaReady?'OK':'Помилка';$('inaState').className='value '+(d.inaReady?'ok':'warn');$('wifi').textContent=d.wifiConnected?d.wifiRSSI+' dBm':'Відключено';$('uptime').textContent=Math.floor(d.uptimeSeconds/3600)+' год '+Math.floor(d.uptimeSeconds%3600/60)+' хв';$('resetReason').textContent=d.resetReason||'—';$('freeHeap').textContent=typeof d.freeHeap==='number'?(d.freeHeap/1024).toFixed(1)+' КБ':'—';$('littlefs').textContent=d.littlefs_mounted?((d.littlefs_used/1024).toFixed(0)+' / '+(d.littlefs_total/1024).toFixed(0)+' КБ'):'Помилка';$('historyRecords').textContent=typeof d.measurementRecords==='number'?d.measurementRecords+' / 2016':'—';$('ntp').textContent=d.ntpSynced?'Синхронізовано':'Очікування';$('ota').textContent=d.otaReady?'Готово':'Очікування';$('buildDateTime').textContent=d.buildDate&&d.buildTime?d.buildDate+' '+d.buildTime:'—';if(d.inaReady){add('v',d.busVoltage);add('i',d.currentMA);add('p',d.powerMW/1000);if(activeTab==='main')drawCharts();}
 }catch(e){$('status').textContent='Втрачено зв’язок з ESP32';$('status').className='card notice danger';console.error(e);}}
@@ -1774,7 +1893,7 @@ String telegramBatteryText() {
   result += "Збірка: " + String(cellCount) + "S\n";
   result += "Напруга: " + String(batteryV, 3) + " В\n";
   float minV = cells[0], maxV = cells[0];
-  for (int i = 0; i < cellCount && i < 6; ++i) {
+  for (int i = 0; i < cellCount && i < 3; ++i) {
     result += "Комірка " + String(i + 1) + ": " +
               String(cells[i], 3) + " В\n";
     if (cells[i] < minV) minV = cells[i];
@@ -2489,8 +2608,11 @@ if (littlefsMounted) {
   Serial.println("LittleFS mount failed - formatting disabled");
 }
 
-// Count persistent measurement-history records at boot.
-initializeMeasurementLog();
+// Prepare the 3S history without modifying the legacy CSV.
+  measurementStorageReady = prepareMeasurementStorage();
+  if (!measurementStorageReady && littlefsMounted)
+    Serial.println("MEASUREMENTS: 3S storage unavailable; original history preserved");
+  if (measurementStorageReady) initializeMeasurementLog();
   loadEnergyCounters();
   loadOutageStats();
   initializeOutageJournal();
@@ -2533,9 +2655,7 @@ switch (savedAdapterState) {
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
 
-  for (uint8_t p : TAP_PINS) {
-    pinMode(p, INPUT);
-  }
+  // Cell taps arrive from C3 over Wi-Fi; no local tap ADC is used.
   pinMode(ADAPTER_SENSE_PIN, INPUT);
 
    // I2C
@@ -2558,6 +2678,8 @@ switch (savedAdapterState) {
     Serial.println("INA226 NOT FOUND");
   }
 
+  batteryQueue = xQueueCreate(1, sizeof(RemoteBatterySnapshot));
+  if (!batteryQueue) Serial.println("BATTERY: queue allocation failed");
   sampleSensors();
   lastSample = millis();
 
@@ -2609,8 +2731,8 @@ Serial.println("NTP synchronization configured");
 
   // Download experiment's stored 5-minute measurements as CSV.
   server.on("/api/measurements", HTTP_GET, []() {
-    if (!littlefsMounted) {
-      server.send(503, "text/plain; charset=utf-8", "LittleFS unavailable");
+    if (!littlefsMounted || !measurementStorageReady) {
+      server.send(503, "text/plain; charset=utf-8", "3S history unavailable; legacy history preserved");
       return;
     }
     File file = LittleFS.open(MEASUREMENT_LOG_FILE, "r");
@@ -2661,6 +2783,10 @@ Serial.println("NTP synchronization configured");
   server.begin();
 
   Serial.println("Web server started");
+  if (batteryQueue && xTaskCreatePinnedToCore(batteryMonitorWorker,
+      "ups-battery", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    Serial.println("BATTERY: worker creation failed");
+  }
   xTaskCreatePinnedToCore(telegramWorker, "ups-tg", 16384, nullptr, 1, nullptr, 0);
   Serial.println("Setup completed");
 }

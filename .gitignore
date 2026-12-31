@@ -11,3 +11,6 @@
 /platformio_override.ini
 
 # include/secrets.example.h is deliberately tracked (placeholders only).
+
+# ESP32-C3 local credentials
+/firmware/esp32-c3/include/config.h

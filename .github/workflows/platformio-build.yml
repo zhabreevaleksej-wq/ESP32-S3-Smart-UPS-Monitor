@@ -1,4 +1,4 @@
-name: PlatformIO Build
+name: PlatformIO Build and Release
 
 on:
   pull_request:
@@ -7,30 +7,52 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Firmware builds must not need repository secrets or write permissions.
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build ESP32-S3 firmware
+    name: Build ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [s3, c3]
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Install PlatformIO
-        run: python -m pip install --upgrade platformio
+        run: python -m pip install platformio
+      - name: Build S3
+        if: matrix.target == 's3'
+        run: |
+          cp include/secrets.example.h include/secrets.h
+          pio run -e esp32s3
+      - name: Build C3 with ADC enabled
+        if: matrix.target == 'c3'
+        run: |
+          cp firmware/esp32-c3/include/config.example.h firmware/esp32-c3/include/config.h
+          sed -i 's/#define ENABLE_CELL_ADC 0/#define ENABLE_CELL_ADC 1/' firmware/esp32-c3/include/config.h
+          pio run -d firmware/esp32-c3 -e usb
 
-      - name: Prepare placeholder credentials for build only
-        run: cp include/secrets.example.h include/secrets.h
-
-      - name: Build firmware (no hardware upload)
-        run: pio run -e esp32s3
+  release:
+    name: Publish v3.11 release
+    needs: build
+    if: "github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release: v3.11 Wi-Fi Battery Monitor')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish release after successful builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v3.11 >/dev/null 2>&1; then
+            echo "Release v3.11 already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create v3.11 --target "$GITHUB_SHA" --title "v3.11 Wi-Fi Battery Monitor" --notes-file RELEASE_NOTES_v3.11.md
