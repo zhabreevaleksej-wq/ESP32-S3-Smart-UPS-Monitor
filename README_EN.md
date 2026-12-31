@@ -22,7 +22,7 @@ Connect the adapter to UPS IN, the battery to BAT and loads to OUT. INA226 and t
 
 ## Why the UPS module changed
 
-The YX850 sometimes reset the S3 during transfer. An unwanted voltage on the battery line also raised concerns about uncontrolled charging. With the 3S / 36 W DC UPS, the S3 stayed running in the observed transfer and charging stopped near 4.20 V per cell in the reported test. Independent cell protection remains unverified.
+I observed occasional S3 resets during transfer with the YX850. I also found an unwanted voltage on the battery line, which raised concerns about uncontrolled charging. After I installed the 3S / 36 W DC UPS, the S3 stayed running in the observed transfer and charging stopped near 4.20 V per cell in the reported test. Independent cell protection remains unverified.
 
 The S3 provides the dashboard, logging and notifications. A battery-side C3 measures the taps and sends them over Wi-Fi, avoiding a direct connection between battery negative and OUT− through the S3 ground. The [transition record](docs/UPS_MODULE_TRANSITION.md) documents the removed resistors, observations and limitations. See [project history](HISTORY.md).
 
