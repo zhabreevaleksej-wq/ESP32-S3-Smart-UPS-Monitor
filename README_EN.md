@@ -20,6 +20,12 @@ The screenshot is from the working bench. Its channel heading still says B1–B6
 
 Connect the adapter to UPS IN, the battery to BAT and loads to OUT. INA226 and the load converters are on the OUT side. A separate LM2596 powers C3 from the battery. B1, B2 and B3 connect through individual dividers to C3. **Do not externally connect battery B− to UPS OUT−.** See the [wiring guide](docs/WIRING_3S_C3.md) for connections and precautions.
 
+## Why the UPS module changed
+
+The YX850 sometimes reset the S3 during transfer. An unwanted voltage on the battery line also raised concerns about uncontrolled charging. With the 3S / 36 W DC UPS, the S3 stayed running in the observed transfer and charging stopped near 4.20 V per cell in the reported test. Independent cell protection remains unverified.
+
+The S3 provides the dashboard, logging and notifications. A battery-side C3 measures the taps and sends them over Wi-Fi, avoiding a direct connection between battery negative and OUT− through the S3 ground. The [transition record](docs/UPS_MODULE_TRANSITION.md) documents the removed resistors, observations and limitations. See [project history](HISTORY.md).
+
 ## Build and upload
 
 Copy include/secrets.example.h to include/secrets.h for S3. Set Wi-Fi, OTA, Telegram, the C3 URL and its Wi-Fi MAC. Open firmware/esp32-c3 as a separate PlatformIO project and copy its include/config.example.h to include/config.h. Enable ADC only after checking the wiring. Keep credentials out of Git.
